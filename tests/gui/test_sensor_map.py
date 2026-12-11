@@ -155,8 +155,10 @@ def test_a_qc_measure(qtbot, placed):
     viewer.trigger("traces.sensors")
     viewer.qstore.flush()
     _map_shown(qtbot, viewer)
-    assert [m.key for m in panel.available_measures("eeg")] == ["signal"], \
-        "measures only once QC has run"
+    # The values read from the signal itself (round 7 added a stretch's);
+    # QC's measures only once QC has run.
+    assert [m.key for m in panel.available_measures("eeg")] == \
+        ["signal", "stretch_mean", "stretch_rms"], "measures only once QC has run"
     panel._fill_value_menu()
     titles = _menu_titles(panel.value_menu)
     assert "Amplitude at the time cursor" in titles and "QUALITY MEASURES" in titles

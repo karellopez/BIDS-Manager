@@ -19,9 +19,12 @@ What is drawn:
   every which way (round 5). Each tile is picked on its own
   (:func:`pick_tiles`: the ray against the tile's plane).
 - **EEG electrodes** (and MEG sensors without a coil frame) as spheres.
-- **The helmet** MNE ships for the system, and **the head**: a smooth
-  surface fitted to the digitised head points (:func:`fit_head_surface`),
-  or for EEG the surface the electrodes sit on.
+- **The helmet** MNE ships for the system, and **the head**: MNE's average
+  head (fsaverage) placed by anatomy (``viz.headmodel``, round 7): by the
+  fiducials, else by the cap's names; EEG electrodes drawn on its scalp or
+  where recorded. When nothing places it (a cap of its own layout and no
+  landmarks), the electrodes sit on a smooth surface fitted through them
+  (:func:`fit_head_surface`), which claims no anatomy.
 - **The digitised head points, the fiducials and the head coils** as small
   spheres.
 """
@@ -145,9 +148,18 @@ class Scene3D:
     landmarks: Points
     coils: Points
     helmet: Optional[Mesh] = None
-    #: The head: fitted to the digitised points, or for EEG the surface the
-    #: electrodes sit on.
+    #: The head: the average head placed (kind "average"), or for EEG with
+    #: nothing to place it a surface through the electrodes (kind "head").
     head: Optional[Mesh] = None
+    #: How the head was placed, or why there is none, in sentences.
+    head_note: str = ""
+    #: Per EEG electrode, its distance to the average scalp as recorded (m).
+    moved: dict = field(default_factory=dict)
+    #: EEG electrodes off the head (drawn where recorded).
+    off_scalp: tuple = ()
+    #: The head's centre (between the ears), from which the electrodes'
+    #: outline is seen; None without a head.
+    head_centre: Optional[np.ndarray] = None
     centre: np.ndarray = field(default_factory=lambda: np.zeros(3))
     #: Radius of a sphere holding everything drawn, m.
     extent: float = 0.15
@@ -210,11 +222,13 @@ def location_spacing(positions) -> float:
 STYLES = ("tiles", "squares", "dots")
 
 
-def build_scene(geometry, kind: str, *, style: str = "tiles") -> Scene3D:
+def build_scene(geometry, kind: str, *, style: str = "tiles", on_scalp: bool = True
+                ) -> Scene3D:
     """The scene of ``kind``'s sensors in ``geometry``: ``mag``, ``grad``,
     ``eeg``, or ``meg`` (every MEG coil: magnetometers and gradiometers),
     MEG coils drawn in ``style`` (:data:`STYLES`); EEG electrodes are always
-    spheres."""
+    spheres, drawn on the average head's scalp (``on_scalp``) or where they
+    were recorded."""
     from .data.sensors import _sphere_centre
 
     meg = kind in ("mag", "grad", "meg")
@@ -268,19 +282,13 @@ def build_scene(geometry, kind: str, *, style: str = "tiles") -> Scene3D:
     if meg and geometry.helmet_vertices is not None:
         helmet = Mesh(np.asarray(geometry.helmet_vertices, dtype=float),
                       np.asarray(geometry.helmet_triangles, dtype=int), "helmet")
-    # The head: fitted to what was digitised on the scalp (for EEG the
-    # electrodes are on it too); EEG with too few points sits on a sphere.
-    on_scalp = [head, landmark_points]
-    if kind == "eeg":
-        on_scalp.append(spheres.positions)
-    scalp_points = np.vstack([a for a in on_scalp if len(a)]) if any(len(a) for a in on_scalp) \
-        else np.zeros((0, 3))
-    head_mesh = None
-    if geometry.frame == "head" and len(scalp_points) >= MIN_FIT_POINTS:
-        head_mesh = fit_head_surface(scalp_points)
-    elif kind == "eeg" and len(spheres.positions) >= 4:
-        v, t = head_surface(spheres.positions)
-        head_mesh = Mesh(v, t, "head")
+    # The head: MNE's average head placed by anatomy (round 7).
+    head_mesh, head_note, moved, off = _head(geometry, kind, spheres, head, marks)
+    head_centre = moved.pop("_centre", None)
+    if kind == "eeg" and on_scalp and moved.get("_drawn") is not None:
+        spheres = Points(moved.pop("_drawn"), spheres.names, radius=spheres.radius,
+                         kinds=spheres.kinds)
+    moved.pop("_drawn", None)
 
     everything = [spheres.positions, tiles.centres, head, coils]
     for mesh in (helmet, head_mesh):
@@ -296,7 +304,52 @@ def build_scene(geometry, kind: str, *, style: str = "tiles") -> Scene3D:
         landmarks=Points(landmark_points, tuple(marks.keys()), radius=0.004),
         coils=Points(coils, tuple(f"HPI coil {k + 1}" for k in range(len(coils))),
                      radius=0.003),
-        helmet=helmet, head=head_mesh, centre=centre, extent=extent, spacing=spacing)
+        helmet=helmet, head=head_mesh, centre=centre, extent=extent, spacing=spacing,
+        head_note=head_note, moved=moved, off_scalp=tuple(off), head_centre=head_centre)
+
+
+def _head(geometry, kind: str, spheres: Points, head_points: np.ndarray, marks: dict):
+    """The head under the sensors: (mesh, note, moved, off). EEG: the average
+    head placed by the fiducials or the cap's names; when neither places it,
+    a smooth surface fitted through the electrodes, which claims no anatomy.
+    MEG in the head frame: the average head placed by the fiducials (its
+    height fitted to the head points), else by the head shape's size.
+    ``moved`` holds each electrode's distance to the scalp, and under
+    "_drawn" where each is drawn on the scalp."""
+    from . import headmodel as hm
+
+    if geometry.frame != "head":
+        return None, "", {}, []
+    if kind == "eeg":
+        names, pos = list(spheres.names), spheres.positions
+        if not len(pos):
+            return None, "", {}, []
+        placement, why = hm.place_eeg(names, pos, marks)
+        if placement is not None:
+            rr, tris = placement.mesh(fine=True)
+            moved = {n: float(d) for n, d in zip(placement.names, placement.distances)}
+            moved["_drawn"] = placement.drawn
+            moved["_centre"] = np.asarray(placement.shift, dtype=float)
+            return (Mesh(rr, tris, "average"), hm.placed_words(placement), moved,
+                    list(placement.off_scalp))
+        from .data.sensors import _sphere_centre
+
+        note = hm.alone_words(why, len(pos)).replace(
+            "The electrodes alone:", "No average head:")
+        if len(pos) >= MIN_FIT_POINTS:
+            mesh = fit_head_surface(pos)
+        elif len(pos) >= 4:
+            v, t = head_surface(pos)
+            mesh = Mesh(v, t, "head")
+        else:
+            return None, note, {}, []
+        return mesh, note + " The electrodes sit on a smooth surface fitted through them.", \
+            {"_centre": _sphere_centre(np.asarray(pos, dtype=float))}, []
+    eeg = np.asarray([s.position for s in geometry.sensors if s.kind == "eeg"
+                      and np.all(np.isfinite(s.position))], dtype=float).reshape(-1, 3)
+    placement = hm.place_meg(marks, head_points, eeg)
+    return Mesh(placement.vertices, placement.triangles, "average"), \
+        hm.placed_words(placement), {"_centre": np.asarray(placement.shift, dtype=float)}, []
 
 
 def _frame(sensors, middle) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -424,19 +477,29 @@ class FieldSpread:
     every sensor still takes a mean), worked out once; :meth:`spread` then
     costs a weighted sum, so the field can follow the time cursor."""
 
-    def __init__(self, mesh: Mesh, positions) -> None:
+    def __init__(self, mesh: Mesh, positions, centre=None) -> None:
         from scipy.spatial import cKDTree
 
         p = np.asarray(positions, dtype=float).reshape(-1, 3)
         self.count = len(p)
         k = min(FIELD_NEIGHBOURS, len(p))
-        width = FIELD_WIDTH * location_spacing(p)
+        spacing = location_spacing(p)
+        width = FIELD_WIDTH * spacing
         dist, idx = cKDTree(p).query(mesh.vertices, k=k)
         dist = np.asarray(dist, dtype=float).reshape(-1, k)
         self.index = np.asarray(idx).reshape(-1, k)
         self.weights = np.maximum(
             np.exp(-((dist - dist[:, :1]) / width) ** 2 - (dist[:, :1] / (4 * width)) ** 2),
             1e-12)
+        #: How much of the field shows at each vertex (1 to 0): all of it
+        #: near the sensors, none beyond their reach and (with the head's
+        #: ``centre``) beyond the outline they draw, so a sparse cap never
+        #: paints the face (round 7; MNE masks its maps alike).
+        near, far = FIELD_REACH
+        t = np.clip((dist[:, 0] / spacing - near) / (far - near), 0.0, 1.0)
+        self.reach = 1.0 - t * t * (3.0 - 2.0 * t)
+        if centre is not None:
+            self.reach = np.minimum(self.reach, outline_reach(mesh.vertices, p, centre, spacing))
 
     def spread(self, values) -> Optional[np.ndarray]:
         """The field at each vertex; a sensor without a value (NaN) is left
@@ -456,6 +519,50 @@ class FieldSpread:
         if missing.any():
             field[missing] = float(np.nanmean(v))
         return field
+
+
+#: How far beyond the sensors a field is painted, in their spacing: in full
+#: up to the first share from the nearest sensor, none from the second.
+FIELD_REACH = (0.7, 1.2)
+#: On a head, the field also ends beyond the outline the electrodes draw
+#: (their convex hull seen from the head's centre): in full up to the first
+#: share of the spacing beyond it, none from the second.
+FIELD_OUTLINE = (0.15, 0.45)
+
+
+def outline_reach(vertices, positions, centre, spacing: float) -> np.ndarray:
+    """How much of a field shows at each vertex by the sensors' outline
+    (:data:`FIELD_OUTLINE`), seen from ``centre`` as a topographic map
+    projects them; 1 everywhere when they draw no outline."""
+    from scipy.spatial import ConvexHull, QhullError
+
+    c = np.asarray(centre, dtype=float)
+    p = np.asarray(positions, dtype=float).reshape(-1, 3)
+    v = np.asarray(vertices, dtype=float).reshape(-1, 3)
+
+    def unit(d):
+        n = np.linalg.norm(d, axis=1, keepdims=True)
+        return d / np.where(n > 0, n, 1.0)
+
+    axis = unit(unit(p - c).mean(axis=0)[None])[0]
+
+    def flat(u):
+        e1 = np.cross(axis, [0.0, 0.0, 1.0] if abs(axis[2]) < 0.9 else [1.0, 0.0, 0.0])
+        e1 /= np.linalg.norm(e1)
+        e2 = np.cross(axis, e1)
+        theta = np.arccos(np.clip(u @ axis, -1.0, 1.0))
+        phi = np.arctan2(u @ e2, u @ e1)
+        return np.column_stack([theta * np.cos(phi), theta * np.sin(phi)])
+
+    try:
+        lines = ConvexHull(flat(unit(p - c))).equations
+    except (QhullError, ValueError):
+        return np.ones(len(v))
+    beyond = np.maximum((flat(unit(v - c)) @ lines[:, :2].T + lines[:, 2]).max(axis=1), 0.0) \
+        * float(np.median(np.linalg.norm(p - c, axis=1)))
+    near, far = FIELD_OUTLINE
+    t = np.clip((beyond / spacing - near) / (far - near), 0.0, 1.0)
+    return 1.0 - t * t * (3.0 - 2.0 * t)
 
 
 def surface_field(mesh: Optional[Mesh], positions, values) -> Optional[np.ndarray]:
@@ -823,9 +930,9 @@ def pick_surface(mesh: Mesh, view, projection, width: int, height: int, x: float
     return origin + t[k] * direction
 
 
-__all__ = ["Camera", "DISC_RADIUS", "DRAG_DEGREES", "FOV", "FieldSpread", "MIN_FIT_POINTS",
-           "Mesh", "PRESETS", "Points", "ROUND_COILS", "STYLES", "is_round", "meridian_frame",
+__all__ = ["Camera", "DISC_RADIUS", "DRAG_DEGREES", "FIELD_OUTLINE", "FIELD_REACH", "FOV",
+           "FieldSpread", "MIN_FIT_POINTS", "Mesh", "PRESETS", "Points", "ROUND_COILS", "STYLES",
            "Scene3D", "Tiles", "build_scene", "cap_directions", "cap_mesh", "cap_triangles",
-           "eye_position", "fit_head_surface", "head_surface", "location_spacing", "look_at",
-           "perspective", "pick", "pick_item", "pick_surface", "pick_tiles", "project", "ray",
-           "surface_field", "vertex_normals"]
+           "eye_position", "fit_head_surface", "head_surface", "is_round", "location_spacing",
+           "look_at", "meridian_frame", "outline_reach", "perspective", "pick", "pick_item",
+           "pick_surface", "pick_tiles", "project", "ray", "surface_field", "vertex_normals"]

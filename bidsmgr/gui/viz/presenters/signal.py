@@ -581,6 +581,11 @@ class SignalPresenter:
         something it shows changed."""
         tr = self.ctx.scene.traces
         panel = self.sensor_panel
+        if "traces.stretch" in paths and tr.stretch is not None and not tr.sensors \
+                and self.source is not None and panel.has_positions():
+            # A stretch is chosen for the map: the map opens on it.
+            self.ctx.run("traces.sensors", value=True)
+            return
         want = bool(tr.sensors and self.source is not None and panel.has_positions())
         if want != self.dock.is_shown("sensors"):
             # Shown: its showEvent draws it (unless it is folded).
@@ -588,7 +593,8 @@ class SignalPresenter:
             return
         if want and (not paths or any(
                 p in ("traces.sensors", "traces.time", "cursor.time", "traces.filter",
-                      "traces.look", "traces.quality", "traces.channels", "scene")
+                      "traces.look", "traces.quality", "traces.channels", "traces.stretch",
+                      "scene")
                 or p.startswith("sources")
                 for p in paths)):
             panel.refresh()

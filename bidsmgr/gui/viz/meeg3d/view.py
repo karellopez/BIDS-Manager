@@ -64,13 +64,18 @@ out vec2 vCorner;
 out vec4 vColour;
 out vec3 vCentre;
 out float vRadius;
+out float vRim;
 void main() {
+    // A negative radius asks for a rim: a sphere coloured by its value on a
+    // field of the same colour stays outlined (round 7).
+    float r = abs(radius);
     vec4 c = uView * vec4(centre, 1.0);
-    vec3 p = c.xyz + vec3(corner * radius, 0.0);
+    vec3 p = c.xyz + vec3(corner * r, 0.0);
     vCorner = corner;
     vColour = colour;
     vCentre = c.xyz;
-    vRadius = radius;
+    vRadius = r;
+    vRim = radius < 0.0 ? 1.0 : 0.0;
     gl_Position = uProj * vec4(p, 1.0);
 }
 """
@@ -81,6 +86,7 @@ in vec2 vCorner;
 in vec4 vColour;
 in vec3 vCentre;
 in float vRadius;
+in float vRim;
 uniform mat4 uProj;
 uniform vec3 uLight;
 out vec4 frag;
@@ -93,6 +99,11 @@ void main() {
     float diffuse = max(dot(n, l), 0.0);
     float specular = pow(max(dot(reflect(-l, n), vec3(0.0, 0.0, 1.0)), 0.0), 32.0);
     vec3 rgb = vColour.rgb * (0.38 + 0.62 * diffuse) + 0.22 * specular;
+    if (vRim > 0.5) {
+        // The outer fifth of the disc in the electrode's own dark ink.
+        float edge = smoothstep(0.62, 0.70, r2);
+        rgb = mix(rgb, vec3(0.11, 0.11, 0.12), edge);
+    }
     vec3 at = vCentre + n * vRadius;
     frag = vec4(fogged(rgb, -at.z), vColour.a);
     vec4 surface = uProj * vec4(at, 1.0);
@@ -399,6 +410,23 @@ def surface_format() -> QSurfaceFormat:
     return fmt
 
 
+#: A head's skin (MEEGqc's report's), the same hue in every theme: a head is
+#: skin-coloured; on a dark theme darker so it does not glare (round 7).
+HEAD_SKIN = {"light": "#D9BBA4", "dark": "#A88E7B"}
+
+
+def head_tone(theme, kind: str = "average") -> tuple[float, float, float, float]:
+    """The colour a head is drawn in: a real head's (the average head, the
+    T1w's scalp) skin-toned; a surface fitted through the sensors, which
+    claims no anatomy, in the theme's neutral tone."""
+    if kind in ("average", "scalp"):
+        return _rgba(HEAD_SKIN["dark" if theme.dark else "light"])
+    skin = _rgba(theme.plot_foreground, 1.0)
+    mix = 0.55 if theme.dark else 0.62
+    base = np.asarray(_rgba(theme.plot_background))
+    return tuple(base[:3] * mix + np.asarray(skin[:3]) * (1 - mix)) + (1.0,)
+
+
 def _rgba(value: str, alpha: float = 1.0) -> tuple[float, float, float, float]:
     r, g, b, _a = parse_colour(value)
     return r / 255.0, g / 255.0, b / 255.0, float(alpha)
@@ -485,6 +513,9 @@ class MeegView3D(QOpenGLWidget):
         #: The sensors' size as a share of their own (smaller, as dots, when
         #: the field is painted on the surface).
         self.sensor_scale = 1.0
+        #: The sensor spheres outlined by a dark rim (values on the sensors
+        #: and on the surface at once).
+        self.sensor_rims = False
         #: Extra surfaces (the T1w's scalp): ``(mesh, rgba)`` each, drawn
         #: solid unless its alpha is below 1.
         self.extra: list[tuple[Mesh, tuple]] = []
@@ -741,8 +772,9 @@ class MeegView3D(QOpenGLWidget):
         scene, theme, show = self.scene, self.ctx.theme, self.show
         rows = []
         if show["sensors"]:
+            r = scene.sensors.radius * self.sensor_scale * (-1.0 if self.sensor_rims else 1.0)
             for k, p in enumerate(scene.sensors.positions):
-                rows.append([*p, *colours[k], scene.sensors.radius * self.sensor_scale])
+                rows.append([*p, *colours[k], r])
         if show["head_points"]:
             dim = _rgba(theme.dim, 1.0)
             rows += [[*p, *dim, scene.head_points.radius] for p in scene.head_points.positions]
@@ -779,10 +811,7 @@ class MeegView3D(QOpenGLWidget):
                     and len(self.surface_colours) == len(field_mesh.vertices))
         head = self.head_mesh if self.head_mesh is not None else scene.head
         if head is not None and show["head"]:
-            skin = _rgba(theme.plot_foreground, 1.0)
-            mix = 0.55 if theme.dark else 0.62
-            base = np.asarray(_rgba(theme.plot_background))
-            tone = tuple(base[:3] * mix + np.asarray(skin[:3]) * (1 - mix)) + (1.0,)
+            tone = head_tone(theme, head.kind)
             out.append({"mesh": head, "solid": True, "colour": tone,
                         "colours": self.surface_colours if (field_on and field_mesh
                                                             is head) else None})
@@ -1585,4 +1614,4 @@ class MeegView3D(QOpenGLWidget):
         self.reset_camera()
 
 
-__all__ = ["MeegView3D", "SHOW", "mesh_normals", "outward"]
+__all__ = ["HEAD_SKIN", "MeegView3D", "SHOW", "head_tone", "mesh_normals", "outward"]

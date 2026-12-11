@@ -258,8 +258,16 @@ SIGNAL = Measure("signal", "Signal", "Amplitude at the time cursor", SIGNAL_UNIT
                  "map.signal")
 #: What a sensor map can show: the signal at the cursor and the QC measures of
 #: each channel. A signed value keeps a range symmetric about zero.
+#: The values of a stretch of the signal (round 7): each channel's mean over
+#: it, and its root mean square, as the traces draw it.
+STRETCH_MEAN = Measure("stretch_mean", "Signal", "Mean over the stretch", SIGNAL_UNIT, True,
+                       1.0, "map.stretch_mean")
+STRETCH_RMS = Measure("stretch_rms", "Signal", "RMS over the stretch", SIGNAL_UNIT, False,
+                      1.0, "map.stretch_rms")
+#: The values read from the signal itself (no QC result needed).
+LIVE = ("signal", "stretch_mean", "stretch_rms")
 MEASURES: tuple[Measure, ...] = (
-    SIGNAL,
+    SIGNAL, STRETCH_MEAN, STRETCH_RMS,
     Measure("std", "Amplitude", "Standard deviation (STD)", SIGNAL_UNIT, False, 1.0,
             "meeg.std"),
     Measure("ptp", "Amplitude", "Peak-to-peak amplitude (PtP)", SIGNAL_UNIT, False, 1.0,

@@ -373,16 +373,25 @@ class SensorView(_Model):
     sensors: bool = True
     helmet: bool = True
     #: The head: the participant's T1w when it is placed (``mri`` says
-    #: how), else a head fitted to the digitised points (MEG) or the
-    #: surface the EEG electrodes sit on.
+    #: how), else MNE's average head placed by anatomy (round 7); for EEG
+    #: with nothing to place it, a surface fitted through the electrodes.
     head: bool = True
     head_points: bool = True
     fiducials: bool = True
     coils: bool = True
     #: The orientation cube in the corner.
     cube: bool = True
-    #: The mapped values painted over the helmet (or the head).
-    field: bool = True
+    #: Where the values are coloured in 3-D (round 7, as MEEGqc's report):
+    #: on the ``sensors`` (the head or helmet plain), on the ``surface`` (a
+    #: field painted over it, the sensors small and plain), or on ``both``
+    #: (the sensors outlined so each stays visible on its own colour). EEG
+    #: opens on the electrodes, MEG on both.
+    colour_eeg: Literal["sensors", "surface", "both"] = "sensors"
+    colour_meg: Literal["sensors", "surface", "both"] = "both"
+    #: EEG on the average head: each electrode drawn on its scalp (True), or
+    #: where it was recorded (an average head is not this person's: some
+    #: then float above it or sink in).
+    on_scalp: bool = True
     #: Helmet and head drawn solid instead of as glass.
     opaque: bool = False
     #: How the participant's T1w is drawn as the head, once the recording
@@ -510,6 +519,10 @@ class TracesState(_Model):
     #: One channel over one stretch, outlined (``traces.go_to``); never
     #: remembered from one file to the next.
     focus: Optional[TraceFocus] = None
+    #: A stretch of the signal chosen by a Shift+drag across the traces
+    #: (run time, seconds, start before end): the sensor map can show each
+    #: channel's mean or root mean square over it (round 7). None: none.
+    stretch: Optional[tuple[float, float]] = None
 
 
 class SpectrumState(_Model):

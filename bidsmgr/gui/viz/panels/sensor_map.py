@@ -106,6 +106,9 @@ CUT_TITLES = (("none", "Nothing"), ("left", "Left half"), ("right", "Right half"
 #: Each cut as the half-space it removes, in the head frame.
 CUT_NORMALS = {"left": (-1.0, 0.0, 0.0), "right": (1.0, 0.0, 0.0),
                "front": (0.0, 1.0, 0.0), "top": (0.0, 0.0, 1.0)}
+#: An EEG electrode's ink when the values are on the head, not on it
+#: (MEEGqc's report's).
+ELECTRODE_INK = "#2B2B2B"
 #: How a type is named over its colour bar when two are shown.
 SHORT = {"mag": "mag", "grad": "grad", "eeg": "EEG"}
 
@@ -218,18 +221,40 @@ class SensorLayouts:
         return [n for g in self.maps[kind]["groups"] for n in g]
 
 
-def page_signal(src, indices: list[int], t0: float, t1: float, spec):
-    """Worker side: the page ``[t0, t1)`` of ``indices`` as the traces draw
-    it (filtered), each channel less its mean over the page."""
+def page_signal(src, indices: list[int], t0: float, t1: float, spec,
+                baseline: Optional[tuple[float, float]] = None):
+    """Worker side: ``[t0, t1)`` of ``indices`` as the traces draw it
+    (filtered), each channel less its mean over ``baseline`` (the page shown;
+    the whole read when None). A stretch beyond the page is read with it."""
     from ....viz.compute.filters import segment
 
     seg = segment(src, indices, t0, t1, spec)
     if seg is None:
         return None
     data = np.asarray(seg.data, dtype=float)
+    times = np.asarray(seg.times, dtype=float)
+    within = np.ones(times.size, dtype=bool) if baseline is None else \
+        (times >= baseline[0]) & (times <= baseline[1])
+    if not within.any():
+        within[:] = True
     with np.errstate(invalid="ignore"):
-        data = data - np.nanmean(data, axis=1, keepdims=True)
-    return {"times": np.asarray(seg.times, dtype=float), "data": data}
+        data = data - np.nanmean(data[:, within], axis=1, keepdims=True)
+    return {"times": times, "data": data}
+
+
+def stretch_values(times, data, start: float, end: float, how: str) -> Optional[np.ndarray]:
+    """Each row's mean (``how`` "mean") or root mean square ("rms") over the
+    samples of ``[start, end]`` (the times of ``times``); None when the
+    stretch holds no sample."""
+    times = np.asarray(times, dtype=float)
+    inside = (times >= start) & (times <= end)
+    if not inside.any():
+        return None
+    part = np.asarray(data, dtype=float)[:, inside]
+    with np.errstate(invalid="ignore"):
+        if how == "rms":
+            return np.sqrt(np.nanmean(part * part, axis=1))
+        return np.nanmean(part, axis=1)
 
 
 class BusyNote(QWidget):
@@ -508,13 +533,14 @@ class SensorMapPanel(QWidget):
     def available_measures(self, kind: str) -> list:
         """The values this map can show for ``kind``: the signal, and every
         QC measure the check gave a channel of the type(s)."""
-        out = [topomap.SIGNAL]
+        out = [topomap.SIGNAL, topomap.STRETCH_MEAN, topomap.STRETCH_RMS]
         res = self.presenter.quality_result()
         if res is not None:
             types = self.kinds_of(kind)
             channels = [c for c in res.get("channels", []) if c.get("type") in types]
-            for m in topomap.MEASURES[1:]:
-                if any(c.get(m.key) is not None for c in channels):
+            for m in topomap.MEASURES:
+                if m.key not in topomap.LIVE and any(c.get(m.key) is not None
+                                                     for c in channels):
                     out.append(m)
         return out
 
@@ -522,8 +548,13 @@ class SensorMapPanel(QWidget):
         """What the map shows now: the chosen value, or the amplitude at the
         cursor while the chosen QC measure has no QC result to come from (a
         map ready to use, never an empty panel saying to run QC)."""
-        chosen = topomap.BY_KEY.get(self.ctx.scene.traces.sensors_value, topomap.SIGNAL)
-        if chosen.key != "signal" and self.presenter.quality_result() is None:
+        tr = self.ctx.scene.traces
+        chosen = topomap.BY_KEY.get(tr.sensors_value, topomap.SIGNAL)
+        if chosen.key in topomap.LIVE:
+            # A stretch's value without a stretch: the amplitude at the cursor.
+            return chosen if chosen.key == "signal" or tr.stretch is not None \
+                else topomap.SIGNAL
+        if self.presenter.quality_result() is None:
             return topomap.SIGNAL
         return chosen
 
@@ -566,6 +597,17 @@ class SensorMapPanel(QWidget):
                 act.setCheckable(True)
                 act.setChecked(m.key == current)
                 act.setToolTip(hover_text(m.explain) or m.title)
+                if m.key in ("stretch_mean", "stretch_rms") and \
+                        self.ctx.scene.traces.stretch is None:
+                    act.setEnabled(False)
+                    act.setToolTip("Shift+drag across the traces to choose a stretch "
+                                   "first. " + (hover_text(m.explain) or ""))
+            if group == "Signal" and self.ctx.scene.traces.stretch is not None:
+                a, b = self.ctx.scene.traces.stretch
+                clear = menu.addAction(f"Clear the stretch ({a:.3f} to {b:.3f} s)",
+                                       lambda: self.ctx.run("traces.stretch"))
+                clear.setToolTip("Remove the stretch: the map shows the amplitude at the "
+                                 "time cursor again")
         if self.presenter.quality_result() is None:
             menu_section(menu, "Quality measures")
             run = menu.addAction("Run QC to map its measures (Q)",
@@ -714,15 +756,44 @@ class SensorMapPanel(QWidget):
                                                "Participant's MRI")
             elif key == "head" and (scene is None or scene.head is None):
                 continue
+            elif key == "head" and scene.head.kind == "average":
+                text, tip = "Head (average, fsaverage)", (
+                    "MNE's average head, placed by anatomy: " + (scene.head_note or ""))
+            elif key == "head":
+                text, tip = "Surface through the electrodes", (
+                    scene.head_note or "A smooth surface fitted through the electrodes")
             self._check(shown, text, lambda k=key: getattr(self.view, k),
                         lambda k=key: self._set_view(**{k: not getattr(self.view, k)}), tip)
         surface = "head" if kind == "eeg" else "helmet"
-        self._check(menu, f"Values on the {surface}", lambda: self.view.field,
-                    lambda: self._set_view(field=not self.view.field),
-                    f"Paint the mapped values over the {surface} between the sensors, as the "
-                    "map spreads them (for one type's field: boxes and dots show each "
-                    "channel's own value)",
-                    enabled=lambda: style() == "field" and not self.view.regions_3d)
+        sensors = "electrodes" if kind == "eeg" else "coils"
+        field_name = "colour_eeg" if kind == "eeg" else "colour_meg"
+        colour = self._sub(menu, "Colour the values")
+        for key, text, tip in (
+                ("sensors", f"On the {sensors}",
+                 f"Each of the {sensors} in its value's colour, the {surface} plain"),
+                ("surface", f"On the {surface}",
+                 f"The values spread over the {surface} between the sensors, as the map "
+                 f"spreads them, the {sensors} small and plain"),
+                ("both", f"On the {surface} and the {sensors}",
+                 f"The field on the {surface} and each of the {sensors} in its own value's "
+                 "colour, outlined so it stays visible on the field")):
+            self._check(colour, text, lambda k=key, f=field_name: getattr(self.view, f) == k,
+                        lambda k=key, f=field_name: self._set_view(**{f: k}),
+                        tip + (" (boxes and dots show each channel's own value on the "
+                               "sensors)" if key != "sensors" else ""),
+                        enabled=(True if key == "sensors" else
+                                 lambda: (style() == "field" or kind in ("eeg", "mag"))
+                                 and not self.view.regions_3d))
+        if kind == "eeg":
+            average = scene is not None and scene.head is not None \
+                and scene.head.kind == "average"
+            self._check(menu, "Electrodes on the scalp", lambda: self.view.on_scalp,
+                        lambda: self._set_view(on_scalp=not self.view.on_scalp),
+                        "On: each electrode drawn on the average head's scalp (moved along "
+                        "the line from the head's centre; hover says how far). Off: where it "
+                        "was recorded (an average head is not this person's: some then float "
+                        "above it or sink in)",
+                        enabled=average)
         self._check(menu, f"Brain regions on the {surface}", lambda: self.view.regions_3d,
                     lambda: self._set_view(regions_3d=not self.view.regions_3d),
                     f"The {surface} divided into brain regions, each translucent in its "
@@ -794,8 +865,14 @@ class SensorMapPanel(QWidget):
         from ..panels.explain_popup import show
 
         measure = self.measure()
-        show(self.info_button, measure.explain, title=measure.title,
-             here=self.canvas.caption, fallback=measure.title)
+        here = self.canvas.caption
+        scene = self._scene_now() if self.view3d is not None and not self.view3d.isHidden() \
+            else None
+        if scene is not None and scene.head_note and not self.t1w_placed():
+            # How the 3-D view's head was placed, or why there is none.
+            here = f"{here} In 3-D: {scene.head_note}" if here else scene.head_note
+        show(self.info_button, measure.explain, title=measure.title, here=here,
+             fallback=measure.title)
 
     # -- the map -------------------------------------------------------------
 
@@ -894,7 +971,7 @@ class SensorMapPanel(QWidget):
         layouts = self._layouts
         names = layouts.names(kind)
         measure = self.measure()
-        if measure.key != "signal":
+        if measure.key not in topomap.LIVE:
             res = self.presenter.quality_result()
             if res is None:
                 return None, "", "Run QC (Q) to map its measures."
@@ -917,19 +994,41 @@ class SensorMapPanel(QWidget):
         present = [n for n in names if n in src.ch_names]
         indices = [src.ch_names.index(n) for n in present]
         spec = FilterSpec(tr.hp, tr.lp, tr.notch)
-        key = (id(src), kind, round(t0, 6), round(t1, 6), spec.hp, spec.lp, spec.notch)
+        # A stretch is read with the page when it goes beyond it; each
+        # channel's mean over the PAGE is taken away either way.
+        r0, r1 = t0, t1
+        stretch = None
+        if measure.key != "signal" and tr.stretch is not None:
+            stretch = (float(tr.stretch[0]) - float(src.start_time),
+                       float(tr.stretch[1]) - float(src.start_time))
+            r0, r1 = min(r0, max(0.0, stretch[0])), max(r1, min(float(src.duration),
+                                                               stretch[1]))
+        key = (id(src), kind, round(r0, 6), round(r1, 6), round(t0, 6), round(t1, 6),
+               spec.hp, spec.lp, spec.notch)
         if key != self._page_key:
             if key != self._wanted_key:
                 self._wanted_key = key
                 self._generation += 1
                 self.ctx.jobs.start("sensors", self._generation, page_signal, src, indices,
-                                    t0, t1, spec)
+                                    r0, r1, spec, (t0, t1))
             # Within one type the last page's map stays until the new one is
             # read (no flicker while scrolling); another type's map under
             # this type's sensors would be wrong, so that says it is reading.
             if self._page is None or self._page_kind != kind:
                 return None, "", "Reading the page..."
         page, page_names = self._page, self._page_names
+        if stretch is not None:
+            how = "rms" if measure.key == "stretch_rms" else "mean"
+            got = stretch_values(page["times"], page["data"], stretch[0], stretch[1], how)
+            if got is None:
+                return None, "", "The stretch holds no sample of this recording."
+            out = {}
+            for k, n in enumerate(page_names):
+                _unit, factor = src.unit_for(layouts.kind_of.get(n, kind))
+                out[n] = float(got[k]) * factor
+            a, b = tr.stretch
+            word = "RMS" if how == "rms" else "mean"
+            return out, f"{word} over {a:.3f} to {b:.3f} s ({b - a:.3f} s)", ""
         # The cursor when it is on this page, else the page's middle: a
         # cursor elsewhere clamped to the page's edge would name a moment
         # it is not at.
@@ -952,7 +1051,9 @@ class SensorMapPanel(QWidget):
         """The values as a field or as boxes, on per-type scales."""
         canvas = self.canvas
         measure = self.measure()
-        signal = measure.key == "signal"
+        # Read from the signal itself (the amplitude at the cursor, a
+        # stretch's mean or RMS): against each channel's mean over the page.
+        signal = measure.key in topomap.LIVE
         assumed = " (positions assumed from the names)" if entry["assumed"] else ""
         label = type_title(kind) + assumed
         posed = self._pose_note(kind)
@@ -963,7 +1064,7 @@ class SensorMapPanel(QWidget):
             for t in self.kinds_of(kind):
                 mine = [v for n, v in values.items() if self._layouts.kind_of.get(n) == t]
                 scales.append(make_scale(t, SHORT.get(t, t), self._unit(t, measure),
-                                         True if signal else measure.signed, mine))
+                                         measure.signed, mine))
             kinds = {n: self._layouts.kind_of.get(n, kind) for n in values}
             how = ("each channel against its mean over the page" if signal
                    else "each channel")
@@ -987,7 +1088,7 @@ class SensorMapPanel(QWidget):
                 location.append(float(v.mean()))
         location = np.asarray(location)
         if signal:
-            signed = kind != "grad"
+            signed = kind != "grad" and measure.signed
             how = ("root mean square of each pair" if kind == "grad"
                    else "against each channel's mean over the page")
         else:
@@ -1030,11 +1131,17 @@ class SensorMapPanel(QWidget):
             return None
         from ....viz.meeg3d import build_scene
 
-        key = (kind, self.view.style)
+        key = (kind, self.view.style, bool(self.view.on_scalp))
         if key not in self._scenes:
             self._scenes[key] = build_scene(self._layouts.geometry, kind,
-                                            style=self.view.style)
+                                            style=self.view.style, on_scalp=self.view.on_scalp)
         return self._scenes[key]
+
+    def colour_mode(self, kind: Optional[str] = None) -> str:
+        """Where the 3-D view colours the values for this type: on the
+        sensors, the surface, or both (``SensorView.colour_eeg/meg``)."""
+        kind = kind or self.kind()
+        return self.view.colour_eeg if kind == "eeg" else self.view.colour_meg
 
     def item_colours(self, scene) -> tuple[np.ndarray, np.ndarray]:
         """Each 3-D item's value and RGBA, as the map shows it: boxes each
@@ -1084,34 +1191,78 @@ class SensorMapPanel(QWidget):
         view.labels = self._labels_3d(scene)
         surface = None
         mesh = scene.field_surface
-        if sv.field and self.canvas.mode == "field" and self.canvas.scale is not None \
-                and mesh is not None:
-            from ....viz.meeg3d import FieldSpread
-
-            # The sensors do not move: their spread over the surface is
-            # worked out once per scene, then each cursor move is a sum.
-            cache = self.__dict__.setdefault("_spread_cache", {})
-            if cache.get("scene") is not scene:
-                cache.update(scene=scene, spread=FieldSpread(mesh, scene.item_positions))
-            spread = cache["spread"].spread(values)
-            if spread is not None:
-                surface = np.c_[self.canvas.colour_of(spread),
-                                np.full(len(spread), 1.0 if sv.opaque else 0.85)]
-                if scene.kind == "eeg":
-                    # The colour is in the field on the head now: electrodes
-                    # in it vanished, so they become small dots in the ink
-                    # colour (the head points are dimmer). MEG coils stand
-                    # off the helmet and keep their colours.
-                    rgba[:, :3] = np.asarray(parse_colour(
-                        self.ctx.theme.plot_foreground)[:3]) / 255.0
+        mode = self.colour_mode(scene.kind if scene.kind == "eeg" else "mag")
+        field_scale = self._field_scale(scene)
+        field_map = field_scale is not None
+        # Values on the surface only where one value stands for a place: a
+        # field, or each EEG electrode or magnetometer as boxes show it (a
+        # gradiometer pair, or both MEG types, colour the sensors whatever
+        # the mode).
+        on_surface = field_map and mode in ("surface", "both") and mesh is not None \
+            and not sv.regions_3d
+        on_sensors = not field_map or mode in ("sensors", "both") or sv.regions_3d
+        if on_surface:
+            surface = self._field_surface(scene, mesh, values, sv.opaque, field_scale)
         if sv.regions_3d and mesh is not None:
             surface = self._region_surface(scene, mesh, sv.opaque)
-        view.sensor_scale = 0.55 if (surface is not None and scene.kind == "eeg"
-                                     and not sv.regions_3d) else 1.0
+        if not on_sensors and surface is not None:
+            # The colour is in the field: the sensors plain, so they never
+            # hide it (EEG: small dark electrodes; MEG: the coils in the
+            # theme's neutral).
+            plain = ELECTRODE_INK if scene.kind == "eeg" else self.ctx.theme.dim
+            rgba[:, :3] = np.asarray(parse_colour(plain)[:3]) / 255.0
+        view.sensor_scale = 0.55 if (not on_sensors and surface is not None
+                                     and scene.kind == "eeg") else 1.0
+        view.sensor_rims = bool(on_sensors and surface is not None and scene.kind == "eeg")
         view.set_colours(rgba)
         view.set_surface_colours(surface)
         self._sync_mri(src, scene)
         self._sync_busy()
+
+    def _field_scale(self, scene):
+        """The scale a field over the surface is coloured on, or None when no
+        field can be painted: the map's own field, else boxes of one type
+        whose every channel has a place of its own (EEG, magnetometers)."""
+        canvas = self.canvas
+        if canvas.mode == "field" and canvas.scale is not None:
+            return canvas.scale
+        if canvas.boxes and scene.kind in ("eeg", "mag") and len(canvas.scales) == 1:
+            return canvas.scales[0]
+        return None
+
+    def _field_surface(self, scene, mesh, values, opaque: bool,
+                       scale=None) -> Optional[np.ndarray]:
+        """The field over ``mesh`` as per-vertex RGBA: the sensors' values
+        spread (worked out once per scene, then a weighted sum each cursor
+        move), faded to the surface's own colour beyond the sensors' reach
+        and, on a head, beyond the outline the electrodes draw (round 7: a
+        sparse cap never paints the face)."""
+        from ....viz.meeg3d import FieldSpread
+        from ..meeg3d.view import head_tone
+
+        cache = self.__dict__.setdefault("_spread_cache", {})
+        if cache.get("scene") is not scene or cache.get("mesh") is not mesh:
+            centre = scene.head_centre if scene.kind == "eeg" else None
+            cache.update(scene=scene, mesh=mesh,
+                         spread=FieldSpread(mesh, scene.item_positions, centre))
+        spreader = cache["spread"]
+        spread = spreader.spread(values)
+        if spread is None:
+            return None
+        rgb = np.asarray(self.canvas.colour_of(spread, scale), dtype=float)
+        rgb = np.where(np.isfinite(rgb), rgb, 0.5)
+        reach = np.asarray(spreader.reach, dtype=float)[:, None]
+        theme = self.ctx.theme
+        if mesh.kind == "helmet":
+            glass = np.asarray(parse_colour(theme.plot_foreground)[:3]) / 255.0
+            base_alpha = 1.0 if opaque else (0.28 if theme.dark else 0.22)
+            alpha = 1.0 if opaque else 0.85
+            out = np.c_[rgb * reach + glass * (1 - reach),
+                        alpha * reach[:, 0] + base_alpha * (1 - reach[:, 0])]
+        else:
+            base = np.asarray(head_tone(theme, mesh.kind)[:3])
+            out = np.c_[rgb * reach + base * (1 - reach), np.ones(len(rgb))]
+        return out
 
     def _region_of(self, item: str) -> Optional[tuple[str, str]]:
         regions = self._layouts.regions if self._layouts is not None else {}
@@ -1329,14 +1480,27 @@ class SensorMapPanel(QWidget):
         return cache["labels"]
 
     def _describe_sensor(self, name: str) -> str:
-        """A 3-D sensor's name and value, as the map says it."""
+        """A 3-D sensor's name and value, as the map says it, and for an EEG
+        electrode on the average head how far it was from its scalp."""
         canvas = self.canvas
+        text = name
         if canvas.boxes:
-            return canvas.describe_channel(name)
-        for k, pair in enumerate(canvas.pairs):
-            if name in pair:
-                return canvas.describe(k)
-        return name
+            text = canvas.describe_channel(name)
+        else:
+            for k, pair in enumerate(canvas.pairs):
+                if name in pair:
+                    text = canvas.describe(k)
+                    break
+        scene = self._scene_now()
+        if scene is not None and name in scene.moved:
+            mm = scene.moved[name] * 1000.0
+            if name in scene.off_scalp:
+                text += f"\nDrawn where it was recorded: {mm:.0f} mm off the average scalp"
+            elif self.view.on_scalp:
+                text += f"\nMoved {mm:.0f} mm onto the average scalp"
+            else:
+                text += f"\n{mm:.0f} mm from the average scalp, drawn where it was recorded"
+        return text
 
     def _paint_overlay(self, p: QPainter, width: int, height: int) -> None:
         """Over the 3-D render: the regions' legend when they are shown on the

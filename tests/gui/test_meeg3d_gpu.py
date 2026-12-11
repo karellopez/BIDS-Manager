@@ -722,14 +722,20 @@ def test_the_t1ws_own_scalp_is_the_head(qtbot, gpu) -> None:
     view.resize(300, 300)
     scene = _scene()
     view.set_scene(scene)
-    view.set_show(sensors=False, helmet=False, head=True)
-    plain = _pixels(view.grabFramebuffer())
+    view.set_show(sensors=False, helmet=False, head=False, cube=False)
+    view.reset_button = False
+    nothing = _pixels(view.grabFramebuffer())
+    view.set_show(head=True)
+    average = _pixels(view.grabFramebuffer())
     vertices, triangles = cap_mesh(np.asarray(scene.centre), 0.08, 2.4, 30, 60)
     view.set_head_mesh(Mesh(vertices, triangles, "scalp"))
     drawn = _pixels(view.grabFramebuffer())
     assert view.gl_ok, view.gl_error
-    bg = drawn[2, 2, :3].astype(int)
-    covered = np.abs(drawn[..., :3].astype(int) - bg).sum(axis=-1) > 20
-    before = np.abs(plain[..., :3].astype(int) - bg).sum(axis=-1) > 20
-    assert covered.sum() > before.sum() + 500, "the scalp drawn as the head"
+    bg = nothing[2, 2, :3].astype(int)
+
+    def covered(px):
+        return np.abs(px[..., :3].astype(int) - bg).sum(axis=-1) > 20
+
+    assert covered(drawn).sum() > covered(nothing).sum() + 500, "the scalp drawn as the head"
+    assert (covered(drawn) != covered(average)).sum() > 500, "in place of the average head"
     view.set_head_mesh(None)

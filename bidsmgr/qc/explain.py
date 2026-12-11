@@ -2521,6 +2521,47 @@ _MEEG: dict[str, Explanation] = {
             "map between sensors is interpolated (Clough-Tocher)."),
         references=(_MNE,),
     ),
+    "map.stretch_mean": Explanation(
+        title="Mean over the stretch",
+        short=("Each sensor's mean over the stretch chosen by a Shift+drag across the "
+               "traces, as the traces show the signal (with their filters), against its own "
+               "mean over the page."),
+        measures=("The field over the head across a stretch of time: an evoked response, a "
+                  "spike, an artefact averaged over its length, positive and negative."),
+        computed=(
+            "The page on screen, and the stretch when it goes beyond the page, are read with "
+            "the traces' filters; each channel's mean over the page is taken away, and its "
+            "mean over the stretch is mapped. Planar gradiometers are combined per location "
+            "as the root mean square of the pair, so their map shows magnitude, not sign."),
+        reading=(
+            "Choose the stretch over what you want to see (a peak, a burst); drag the band "
+            "to move it, its edges to resize it. A pattern that cancels within the stretch "
+            "(an oscillation) averages to little: its RMS shows it."),
+        causes="Brain activity, artefacts (heart, eyes, movement), environmental fields.",
+        caveats=(
+            "The mean taken away depends on the page shown. The map between sensors is "
+            "interpolated (Clough-Tocher)."),
+        references=(_MNE,),
+    ),
+    "map.stretch_rms": Explanation(
+        title="RMS over the stretch",
+        short=("Each sensor's root mean square over the stretch chosen by a Shift+drag "
+               "across the traces: how strong its signal is there, whatever the sign."),
+        measures=("Where the signal is strong across a stretch of time, oscillations "
+                  "included (a mean cancels them)."),
+        computed=(
+            "As the mean over the stretch, the square root of the mean of the squares: each "
+            "channel less its mean over the page, read with the traces' filters. Planar "
+            "gradiometers are combined per location as the root mean square of the pair."),
+        reading=(
+            "High values mark where the stretch's activity is: an alpha burst over the back, "
+            "muscle at the temples, a bad channel standing out on its own."),
+        causes="Brain activity, artefacts (heart, eyes, movement, muscle), noisy channels.",
+        caveats=(
+            "Always positive: the sign is lost, a slow drift within the page counts as "
+            "signal."),
+        references=(_MNE,),
+    ),
     "meeg.follows": Explanation(
         title="Correlation with the type (PREP)",
         short=("How well the channel correlates with the other channels of its type. An EEG "

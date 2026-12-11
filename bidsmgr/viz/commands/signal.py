@@ -134,6 +134,44 @@ def cursor_time(store: "SceneStore", t: Optional[float] = None) -> set[str]:
     return {"cursor.time"}
 
 
+#: The shortest stretch kept (s): a click is not a stretch.
+MIN_STRETCH_S = 0.005
+#: The sensor map's values over a stretch (``viz.compute.topomap``).
+STRETCH_MEASURES = ("stretch_mean", "stretch_rms")
+
+
+@command("traces.stretch", "Choose a stretch of the signal", category="Time")
+def traces_stretch(store: "SceneStore", start: Optional[float] = None,
+                   end: Optional[float] = None) -> set[str]:
+    """The stretch from ``start`` to ``end`` (seconds of RUN time, either
+    order, kept within the recording); no ``start``: none. A sensor map
+    showing the amplitude at the cursor turns to the mean over the stretch
+    when one is first chosen; one showing a stretch's value turns back to
+    the amplitude at the cursor when it goes."""
+    tr = store.scene.traces
+    new = None
+    if start is not None and end is not None:
+        lo, hi = sorted((float(start), float(end)))
+        src = source(store)
+        if src is not None:
+            first = float(src.start_time)
+            last = first + float(src.duration)
+            lo, hi = max(lo, first), min(hi, last)
+        if hi - lo >= MIN_STRETCH_S:
+            new = (lo, hi)
+    if new == tr.stretch:
+        return set()
+    changed = {"traces.stretch"}
+    if new is not None and tr.stretch is None and tr.sensors_value == "signal":
+        tr.sensors_value = "stretch_mean"
+        changed.add("traces.sensors")
+    if new is None and tr.sensors_value in STRETCH_MEASURES:
+        tr.sensors_value = "signal"
+        changed.add("traces.sensors")
+    tr.stretch = new
+    return changed
+
+
 # ---------------------------------------------------------------------------
 # Channels and scale
 # ---------------------------------------------------------------------------

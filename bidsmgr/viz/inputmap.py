@@ -53,6 +53,7 @@ RENDER_TOOLS = {**RENDER_DRAG_TOOLS, **RENDER_WHEEL_TOOLS}
 #: Tools of a traces canvas (MEG, EEG, physio).
 TRACES_DRAG_TOOLS = {
     "scrub": "Drag the recording along",
+    "stretch": "Choose a stretch for the sensor map",
     "none": "Nothing",
 }
 TRACES_WHEEL_TOOLS = {
@@ -70,7 +71,7 @@ GESTURES = {
               "wheel", "shift+wheel", "ctrl+wheel", "alt+wheel", "hwheel", "h+wheel"),
     "render": ("left", "right", "middle", "shift+left", "ctrl+left", "alt+left",
                "wheel", "shift+wheel", "ctrl+wheel", "hwheel"),
-    "traces": ("left", "right", "middle", "wheel", "shift+wheel", "ctrl+wheel",
+    "traces": ("left", "right", "middle", "shift+left", "wheel", "shift+wheel", "ctrl+wheel",
                "alt+wheel", "hwheel"),
 }
 
@@ -97,6 +98,7 @@ DEFAULT_MOUSEMAP: dict[str, str] = {
     # Traces: the old view's gestures (drag scrubs, wheel scrolls channels)
     # plus time on a horizontal scroll and zoom on Ctrl.
     "traces:left": "scrub",
+    "traces:shift+left": "stretch",
     "traces:wheel": "channels",
     "traces:hwheel": "time",
     "traces:shift+wheel": "time",

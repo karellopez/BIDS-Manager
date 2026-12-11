@@ -285,6 +285,12 @@ class TracesCanvas(QWidget):
         self._draft = None
         self._draft_t0: Optional[float] = None
         self._placing = False
+        # The stretch for the sensor map (round 7): one band and its label,
+        # made on first use, hidden and reused, never removed (guard 8d); the
+        # start of a Shift+drag choosing it.
+        self._stretch_item = None
+        self._stretch_text = None
+        self._stretch_t0: Optional[float] = None
 
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
@@ -510,6 +516,7 @@ class TracesCanvas(QWidget):
         if tr.events:
             self._draw_events(t0 + src.start_time, t1 + src.start_time, top)
         self._draw_bad_spans(t0 + src.start_time, t1 + src.start_time, top)
+        self._draw_stretch(top)
         focus_row = self._draw_focus(src, shown, row_of, tr)
         if self._strip.focus_row != focus_row:
             self._strip.focus_row = focus_row
@@ -1067,13 +1074,16 @@ class TracesCanvas(QWidget):
         often than 60 Hz; the release always redraws, so the view lands
         where the cursor left it."""
         src = self.source
+        button = {Qt.MouseButton.LeftButton: "left", Qt.MouseButton.RightButton: "right",
+                  Qt.MouseButton.MiddleButton: "middle"}.get(event.button(), "left")
+        tool = inputmap.lookup("traces", button, self._mods(event), self.ctx.settings.mousemap)
+        if src is not None and (tool == "stretch" or self._stretch_t0 is not None):
+            self._stretch_drag(event)
+            return
         if (src is not None and self.ctx.scene.traces.annotate
                 and event.button() == Qt.MouseButton.LeftButton):
             self._annotate_drag(event)
             return
-        button = {Qt.MouseButton.LeftButton: "left", Qt.MouseButton.RightButton: "right",
-                  Qt.MouseButton.MiddleButton: "middle"}.get(event.button(), "left")
-        tool = inputmap.lookup("traces", button, self._mods(event), self.ctx.settings.mousemap)
         if src is None or src.duration <= 0 or tool != "scrub":
             event.ignore()
             return
@@ -1099,6 +1109,107 @@ class TracesCanvas(QWidget):
         self._drag_last = time.perf_counter()
         if finish:
             self._drag_t0 = None
+
+    def _stretch_drag(self, event) -> None:
+        """Shift+drag (rebindable): a stretch for the sensor map, drawn while
+        the drag lasts, chosen when it ends."""
+        event.accept()
+        t = float(self._vb.mapSceneToView(event.scenePos()).x())
+        if event.isStart():
+            self._focus_viewer()
+            self._stretch_t0 = float(self._vb.mapSceneToView(event.buttonDownScenePos()).x())
+        if self._stretch_t0 is None:
+            return
+        if event.isFinish():
+            t0, self._stretch_t0 = self._stretch_t0, None
+            self.ctx.run("traces.stretch", start=t0, end=t)
+            self.ctx.qstore.flush()
+            self.redraw()
+            return
+        self._show_stretch(min(self._stretch_t0, t), max(self._stretch_t0, t), None)
+
+    def _stretch_items(self):
+        """The stretch's band and label, made once (movable: drag the band to
+        move it, an edge to resize it; a right-click offers to clear it)."""
+        pg = self._pg
+        if self._stretch_item is None:
+            item = pg.LinearRegionItem(values=(0, 1), movable=True)
+            item.setZValue(-6)
+            item.sigRegionChangeFinished.connect(self._on_stretch_moved)
+            item.mouseClickEvent = self._on_stretch_clicked
+            self.plot.addItem(item, ignoreBounds=True)
+            text = pg.TextItem("", anchor=(0, 0))
+            text.setZValue(20)
+            self.plot.addItem(text, ignoreBounds=True)
+            self._stretch_item, self._stretch_text = item, text
+        return self._stretch_item, self._stretch_text
+
+    def _show_stretch(self, lo: float, hi: float, top: Optional[float]) -> None:
+        item, text = self._stretch_items()
+        pg = self._pg
+        accent = self.ctx.theme.accent
+        self._placing = True
+        try:
+            item.setBrush(pg.mkBrush(_qcolor(accent).name() + "2e"))
+            item.setHoverBrush(pg.mkBrush(_qcolor(accent).name() + "46"))
+            for edge in item.lines:
+                edge.setPen(pg.mkPen(color=accent, width=1.5))
+                edge.setHoverPen(pg.mkPen(color=accent, width=3))
+            item.setRegion((lo, hi))
+        finally:
+            self._placing = False
+        item.setToolTip("The stretch the sensor map shows: drag it to move it, an edge to "
+                        "resize it; right-click to clear it")
+        item.setVisible(True)
+        if top is None:
+            text.setVisible(False)
+            return
+        text.setFont(fonts.font(fonts.SMALL_PX, bold=True))
+        # On a halo of the plot's background: a trace crossing the label
+        # read as a line struck through it.
+        bg = "#11161d" if self._dark_override() else self.ctx.theme.plot_background
+        text.fill = pg.mkBrush(_qcolor(bg).name() + "d8")
+        text.setText(f"Stretch {hi - lo:.3f} s", color=accent)
+        text.setPos(lo, top)
+        text.setVisible(True)
+
+    def _draw_stretch(self, top: float) -> None:
+        stretch = self.ctx.scene.traces.stretch
+        if stretch is None:
+            if self._stretch_item is not None and self._stretch_t0 is None:
+                self._stretch_item.setVisible(False)
+                self._stretch_text.setVisible(False)
+            return
+        self._show_stretch(float(stretch[0]), float(stretch[1]), top)
+
+    def _on_stretch_moved(self, *_args) -> None:
+        if self._placing or self._stretch_item is None:
+            return
+        lo, hi = self._stretch_item.getRegion()
+        self.ctx.run("traces.stretch", start=float(lo), end=float(hi))
+
+    def _on_stretch_clicked(self, event) -> None:
+        if event.button() != Qt.MouseButton.RightButton:
+            event.ignore()
+            return
+        event.accept()
+        from ..menus import popup_menu
+
+        menu = popup_menu(self, transient=True)
+        tr = self.ctx.scene.traces
+        for key, text in (("stretch_mean", "Map its mean"), ("stretch_rms", "Map its RMS")):
+            act = menu.addAction(text, lambda k=key: self.ctx.run("traces.sensors", value=True,
+                                                                  show=k))
+            act.setCheckable(True)
+            act.setChecked(tr.sensors and tr.sensors_value == key)
+        menu.addSeparator()
+        menu.addAction("Clear the stretch", lambda: self.ctx.run("traces.stretch"))
+        menu.exec(QCursor.pos())
+
+    def stretch_band(self):
+        """The stretch's band on screen, or None (tests)."""
+        item = self._stretch_item
+        return item if item is not None and item.isVisible() else None
 
     def _annotate_drag(self, event) -> None:
         """Annotation mode: a drag across the traces marks a bad segment."""
